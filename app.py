@@ -1,5 +1,6 @@
 """CineCue website. Run with: python -m streamlit run app.py"""
 from datetime import datetime
+from datetime import datetime
 import html
 import json
 from pathlib import Path
@@ -12,11 +13,16 @@ import streamlit as st
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 from cinecue.accounts import AccountError, AccountStore, database_url, read_env_file  # noqa: E402
+from cinecue.accounts import AccountError, AccountStore, database_url, read_env_file  # noqa: E402
 from cinecue.artifacts import load_bundle, save_bundle  # noqa: E402
+from cinecue.context import DAYPARTS, WEEKDAYS, ContextRanker, daypart  # noqa: E402
 from cinecue.context import DAYPARTS, WEEKDAYS, ContextRanker, daypart  # noqa: E402
 from cinecue.data import table_path  # noqa: E402
 from cinecue.demo import context_tables, fit_demo, fit_tables, recommend_in_context, taste_match  # noqa: E402
+from cinecue.demo import context_tables, fit_demo, fit_tables, recommend_in_context, taste_match  # noqa: E402
 from cinecue.first_run import official_tables  # noqa: E402
+from cinecue.hub import download_models, model_repo  # noqa: E402
+from cinecue.likes import load_likes, make_like, save_likes  # noqa: E402
 from cinecue.hub import download_models, model_repo  # noqa: E402
 from cinecue.likes import load_likes, make_like, save_likes  # noqa: E402
 from cinecue.search import TitleSearch, display_title, label  # noqa: E402
@@ -184,6 +190,149 @@ def nav_label(name):
     return f"{PAGE_ICONS[name]} {name}" + (f" :primary-badge[{count}]" if count else "")
 
 
+
+# ---------- Accounts (PostgreSQL tables from prisma/schema.prisma) ----------
+read_env_file(ROOT / ".env")  # local DATABASE_URL; the file is git-ignored
+DATABASE = database_url()
+
+
+@st.cache_resource(ttl=60, show_spinner=False)
+def accounts_available(url):
+    """(True, None) when the account database is reachable and migrated, else (False, reason)."""
+    try:
+        AccountStore(url).check()
+        return True, None
+    except Exception as error:  # unreachable server, wrong password, or tables not migrated yet
+        return False, (str(error).strip().splitlines() or [type(error).__name__])[0][:200]
+
+
+ACCOUNTS, ACCOUNTS_ERROR = accounts_available(DATABASE) if DATABASE else (False, None)
+
+
+def store():
+    """This browser session's database connection."""
+    if "account_store" not in st.session_state:
+        st.session_state.account_store = AccountStore(DATABASE)
+    return st.session_state.account_store
+
+
+def current_user():
+    return st.session_state.get("user") if ACCOUNTS else None
+
+
+# ---------- Likes and the current moment ----------
+# With accounts, guests keep likes and the watchlist for this visit and signed-in users keep them
+# in the database. Without a database (local use), likes go to data/likes.json as before.
+st.session_state.setdefault("watchlist", {})
+if "likes" not in st.session_state:
+    st.session_state.likes = [] if ACCOUNTS else load_likes(LIKES_FILE)
+    st.session_state.likes_rev = 0
+
+
+def set_likes(likes, message=None):
+    """Replace the likes, persist them, and tell widgets that mirror them to refresh."""
+    user = current_user()
+    if user:
+        try:
+            store().sync_likes(user.id, likes)
+        except Exception as error:  # keep the screen consistent with what was saved
+            st.session_state.toast = (f"Your likes could not be saved: {error}", ":material/error:")
+            return
+    elif not ACCOUNTS:
+        save_likes(LIKES_FILE, likes)
+    st.session_state.likes = likes
+    st.session_state.likes_rev += 1
+    if message:
+        st.session_state.toast = (message, ":material/favorite:")
+
+
+def set_saved(movie, saved):
+    """Add or remove a movie from the watchlist, in the account when signed in."""
+    key = str(movie.get("movie_id", movie["title"]))
+    user = current_user()
+    if user and movie.get("movie_id") is not None:
+        try:
+            if saved:
+                store().save(user.id, movie["movie_id"], movie["title"], movie.get("genres", ""))
+            else:
+                store().unsave(user.id, movie["movie_id"])
+        except Exception as error:
+            st.session_state.toast = (f"Your watchlist could not be saved: {error}", ":material/error:")
+            return
+    name = label(movie["title"])
+    if saved:
+        st.session_state.watchlist[key] = movie
+        st.session_state.toast = (f"Saved {name} to your watchlist", ":material/bookmark_added:")
+    else:
+        st.session_state.watchlist.pop(key, None)
+        st.session_state.toast = (f"Removed {name} from your watchlist", ":material/bookmark_remove:")
+
+
+def finish_login(user, verb):
+    """Load the account's likes and watchlist, adding anything liked or saved as a guest this visit."""
+    accounts = store()
+    likes = accounts.likes(user.id)
+    known = {like["movie_id"] for like in likes}
+    guest_likes = [like for like in st.session_state.likes if like["movie_id"] not in known]
+    if guest_likes:
+        likes = likes + guest_likes
+        accounts.sync_likes(user.id, likes)
+    saved = {str(item["movie_id"]): item for item in accounts.watchlist(user.id)}
+    guest_saved = [movie for key, movie in st.session_state.watchlist.items()
+                   if key not in saved and movie.get("movie_id") is not None]
+    for movie in guest_saved:
+        accounts.save(user.id, movie["movie_id"], movie["title"], movie.get("genres", ""))
+        saved[str(movie["movie_id"])] = movie
+    st.session_state.user = user
+    st.session_state.likes = likes
+    st.session_state.likes_rev += 1
+    st.session_state.watchlist = saved
+    merged = len(guest_likes) + len(guest_saved)
+    st.session_state.toast = (f"{verb}, {user.display_name}." + (f" Added {merged} item{'s' if merged != 1 else ''} "
+                              "from this visit to your account." if merged else ""), ":material/waving_hand:")
+
+
+def log_out():
+    name = st.session_state.pop("user").display_name
+    st.session_state.likes = []
+    st.session_state.likes_rev += 1
+    st.session_state.watchlist = {}
+    st.session_state.toast = (f"Logged out. See you soon, {name}.", ":material/logout:")
+
+
+def restore(key):
+    if key not in st.session_state:
+        st.session_state[key] = st.session_state.get(f"kept_{key}", REMEMBERED[key])
+
+
+def keep(key):
+    st.session_state[f"kept_{key}"] = st.session_state.get(key)
+
+
+def moment():
+    """The context recommendations use: the clock, or the day and time picked in the sidebar."""
+    if st.session_state.get("ctx_live", True):
+        now = datetime.now().astimezone()
+        return now.weekday(), daypart(now.hour)
+    return (WEEKDAYS.index(st.session_state.get("ctx_day", WEEKDAYS[0])),
+            DAYPARTS.index(st.session_state.get("ctx_part", DAYPARTS[3])))
+
+
+def toggle_like(movie_id, title):
+    likes = st.session_state.likes
+    if any(like["movie_id"] == movie_id for like in likes):
+        set_likes([like for like in likes if like["movie_id"] != movie_id], f"Removed {label(title)} from your likes")
+    else:
+        weekday, part = moment()
+        set_likes(likes + [make_like(movie_id, weekday=weekday, part=part, title=title)],
+                  f"Liked {label(title)} · {WEEKDAYS[weekday]} {DAYPARTS[part]}")
+
+
+def nav_label(name):
+    count = len(st.session_state.watchlist) if name == "Watchlist" else 0
+    return f"{PAGE_ICONS[name]} {name}" + (f" :primary-badge[{count}]" if count else "")
+
+
 def phase(name, signature):
     """Return 'a' or 'b', flipping whenever `signature` changes.
 
@@ -200,7 +349,92 @@ def phase(name, signature):
 # ---------- Sidebar ----------
 weekday, part = moment()
 when_now = f"{WEEKDAYS[weekday]} {DAYPARTS[part]}"
+weekday, part = moment()
+when_now = f"{WEEKDAYS[weekday]} {DAYPARTS[part]}"
 with st.sidebar:
+    st.markdown('<div class="brand">CINECUE<small>Movie picks, with a reason</small></div>', unsafe_allow_html=True)
+    if ACCOUNTS:
+        user = current_user()
+        with st.container(key="account"):
+            if user:
+                st.markdown(f'<div class="account"><span class="avatar" aria-hidden="true">'
+                            f'{html.escape(user.display_name[:1].upper())}</span><div><b>{html.escape(user.display_name)}</b>'
+                            f'<span>{html.escape(user.email)}</span></div></div>', unsafe_allow_html=True)
+                if st.button("Log out", key="logout", icon=":material/logout:", width="stretch"):
+                    log_out()
+                    st.rerun()
+            else:
+                with st.popover("Log in or sign up", icon=":material/account_circle:", width="stretch"):
+                    login_tab, signup_tab = st.tabs(["Log in", "Sign up"])
+                    with login_tab, st.form("login_form", clear_on_submit=True, border=False):
+                        email = st.text_input("Email", autocomplete="email")
+                        password = st.text_input("Password", type="password", autocomplete="current-password")
+                        if st.form_submit_button("Log in", type="primary", width="stretch"):
+                            try:
+                                finish_login(store().log_in(email, password), "Welcome back")
+                                st.rerun()
+                            except AccountError as error:
+                                st.error(str(error))
+                            except Exception:
+                                st.error("The account service is not responding. Try again in a moment.")
+                    with signup_tab, st.form("signup_form", clear_on_submit=True, border=False):
+                        name = st.text_input("Name", autocomplete="name", max_chars=60)
+                        email = st.text_input("Email", autocomplete="email")
+                        password = st.text_input("Password", type="password", autocomplete="new-password",
+                                                 help="At least 8 characters. Stored only as a salted scrypt hash.")
+                        confirm = st.text_input("Repeat password", type="password", autocomplete="new-password")
+                        if st.form_submit_button("Create account", type="primary", width="stretch"):
+                            if password != confirm:
+                                st.error("The two passwords do not match.")
+                            else:
+                                try:
+                                    finish_login(store().sign_up(email, name, password), "Welcome")
+                                    st.rerun()
+                                except AccountError as error:
+                                    st.error(str(error))
+                                except Exception:
+                                    st.error("The account service is not responding. Try again in a moment.")
+                st.markdown('<div class="ctx-hint">Browsing as a guest: likes and saves last for this visit. '
+                            'Log in to keep them.</div>', unsafe_allow_html=True)
+    elif DATABASE:
+        st.caption(f":material/cloud_off: Accounts are unavailable right now ({ACCOUNTS_ERROR}).")
+    st.markdown('<div class="side-label">Browse</div>', unsafe_allow_html=True)
+    page = st.radio("Explore", PAGES, format_func=nav_label, label_visibility="collapsed", key="page")
+
+    st.markdown('<div class="side-label">Right now</div>', unsafe_allow_html=True)
+    with st.container(key="ctxcard"):
+        on_day = sum(like["weekday"] == weekday for like in st.session_state.likes)
+        hint = (f"{on_day} of your likes are from {WEEKDAYS[weekday]}s" if on_day else
+                f"Like a movie and it remembers it was a {WEEKDAYS[weekday]}")
+        st.markdown(f'<div class="ctx-now" title="Likes you make now are stamped with this day and time.">'
+                    f'<span class="ctx-icon">{DAYPART_ICONS[part]}</span><div><b>{WEEKDAYS[weekday]}</b>'
+                    f'<span>{DAYPARTS[part]}</span></div></div><div class="ctx-hint">{hint}</div>',
+                    unsafe_allow_html=True)
+        live = st.toggle("Use my clock", value=True, key="ctx_live",
+                         help="Off: pick a day and time to see how your picks change, e.g. a Monday evening.")
+        if not live:
+            day_col, part_col = st.columns(2)
+            day_col.selectbox("Day", WEEKDAYS, key="ctx_day", label_visibility="collapsed")
+            part_col.selectbox("Time", DAYPARTS, index=3, key="ctx_part", label_visibility="collapsed")
+
+    likes_now = st.session_state.likes
+    st.markdown(f'<div class="side-label">Your likes <b>{len(likes_now)}</b></div>', unsafe_allow_html=True)
+    if likes_now:
+        recent = sorted(likes_now, key=lambda like: like["liked_at"], reverse=True)[:5]
+        st.markdown('<ul class="like-list">' + "".join(
+            f'<li class="{"same" if like["weekday"] == weekday else ""}" '
+            f'title="{html.escape(label(like["title"]) if like["title"] else str(like["movie_id"]))} · liked on a '
+            f'{WEEKDAYS[like["weekday"]]} {DAYPARTS[like["part"]]}"><span class="t">'
+            f'{html.escape(display_title(like["title"])[0] if like["title"] else "Movie " + str(like["movie_id"]))}'
+            f'</span><span class="d">{WEEKDAYS[like["weekday"]][:3]} {DAYPARTS[like["part"]]}</span></li>'
+            for like in recent) + "</ul>"
+            + (f'<div class="ctx-hint">+ {len(likes_now) - 5} more in Discover</div>' if len(likes_now) > 5 else ""),
+            unsafe_allow_html=True)
+    else:
+        st.markdown('<div class="ctx-hint">Tap ♥ on any movie. Each like remembers the day and time.</div>',
+                    unsafe_allow_html=True)
+    st.markdown('<div class="side-gap"></div>', unsafe_allow_html=True)
+    dark_mode = st.toggle(":material/dark_mode: Dark mode", value=True, key="dark_mode")
     st.markdown('<div class="brand">CINECUE<small>Movie picks, with a reason</small></div>', unsafe_allow_html=True)
     if ACCOUNTS:
         user = current_user()
@@ -290,11 +524,11 @@ page_phase = phase("page", page)
 # Flat and dark by default: near-black surfaces, one red accent for actions and the active page,
 # green for strong matches. No gradients, glows or decorative motion.
 palette = (
-    dict(bg="#141414", side="#0e0e0e", surface="#1c1c1c", control="#262626", text="#f2f2f2", muted="#a0a0a0",
-         border="#2c2c2c", accent="#e0262f", accent_soft="rgba(224,38,47,.14)", bar="#333333", good="#46d369")
+    dict(bg="#0f1519", surface="#172127", control="#1f2c34", text="#e6eef2", muted="#9fb2bf",
+         border="#2c3b45", accent="#5fd0c2", accent_soft="rgba(95,208,194,.14)", bar="#2c3b45")
     if dark_mode else
-    dict(bg="#f4f4f4", side="#ffffff", surface="#ffffff", control="#ebebeb", text="#141414", muted="#5e5e5e",
-         border="#dddddd", accent="#c3161e", accent_soft="rgba(195,22,30,.08)", bar="#e2e2e2", good="#178a3c")
+    dict(bg="#f4f6f7", surface="#ffffff", control="#eef3f4", text="#16262b", muted="#566770",
+         border="#dbe3e6", accent="#007e77", accent_soft="rgba(0,126,119,.09)", bar="#e3eaec")
 )
 tokens = ";".join(f"--cue-{name.replace('_', '-')}:{value}" for name, value in palette.items())
 st.markdown(f"<style>:root{{{tokens};color-scheme:{'dark' if dark_mode else 'light'}}}</style>",
@@ -345,14 +579,12 @@ html,body,[data-testid="stApp"],.stApp button,.stApp input {font-family:'Inter',
 [data-baseweb="select"] svg,[data-baseweb="input"] svg {fill:var(--cue-text)}
 [data-baseweb="popover"] *,[role="option"] * {color:var(--cue-text)}
 .stApp input::placeholder {color:var(--cue-muted)}
-[data-baseweb="tag"] {background:var(--cue-bar)!important;color:var(--cue-text);border-radius:3px!important}
-[data-testid="stExpander"] details {background:var(--cue-surface);border:1px solid var(--cue-border);border-radius:6px}
-[data-testid="stExpander"] summary p {font-weight:600}
-[data-testid="stAlert"],[data-testid="stAlertContainer"] {background:var(--cue-surface)!important;color:var(--cue-text)!important;
-  border-radius:6px}
-[data-testid="stAlertContainer"] p,[data-testid="stAlertContainer"] em {color:var(--cue-text)!important}
-[data-testid="stAlertContainer"] [data-testid="stIconMaterial"] {color:var(--cue-accent)!important}
-[data-testid="stCheckbox"]:not([data-selected="true"]) label > div:not([data-testid]) {background:var(--cue-bar)!important}
+[data-baseweb="tag"] {background:var(--cue-accent-soft)!important;color:var(--cue-text)}
+[data-testid="stExpander"] details {background:var(--cue-surface);border-color:var(--cue-border)}
+[data-testid="stAlert"] {background:var(--cue-control);color:var(--cue-text)}
+
+/* Streamlit widgets drawn with the light base theme: re-colour them from the tokens. */
+[data-testid="stCheckbox"]:not([data-selected="true"]) label > div:not([data-testid]) {background:var(--cue-border)!important}
 [data-testid="stSelectbox"] [role="group"],[data-testid="stMultiSelect"] [role="group"] {background:var(--cue-control)!important;
   border-color:var(--cue-border)!important}
 [data-testid="stSelectbox"] button,[data-testid="stMultiSelect"] button {background:transparent!important}
@@ -478,73 +710,25 @@ html,body,[data-testid="stApp"],.stApp button,.stApp input {font-family:'Inter',
 .poster .liked {right:.45rem;top:.45rem;color:#ff4d5a}
 .movie-title {font-size:.95rem;font-weight:600;line-height:1.25;height:2.5em;margin:.15rem 0 0;
   display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.meta {font-size:.76rem;color:var(--cue-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;height:1.2rem}
-.meta .star {color:var(--cue-text);font-weight:600;margin-right:.35rem}
-.reason {font-size:.78rem;line-height:1.35;color:var(--cue-muted);height:2.7em;overflow:hidden;
-  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
-.reason b {color:var(--cue-text);font-weight:600}
-[class*="st-key-cuecard"] .stButton button {min-height:2rem;padding:.2rem .4rem;font-size:.8rem}
-[class*="-like-on-"] button {color:#ff4d5a!important}
-[class*="-btn-on-"] button {color:var(--cue-good)!important}
-
-/* ---------- Taste match ---------- */
-.lv5,.lv4 {--lv:var(--cue-good)} .lv3 {--lv:#8bc34a} .lv2 {--lv:#e0b341} .lv1 {--lv:#e8853d} .lv0 {--lv:#e5484d}
-.match {height:4.1rem;overflow:hidden}
-.match .mv {display:flex;align-items:baseline;gap:.4rem;font-size:.8rem;white-space:nowrap}
-.match .mv b {color:var(--lv);font-weight:700}
-.match .mv .mr {color:var(--cue-text);font-weight:700;font-variant-numeric:tabular-nums}
-.match .shift {font-size:.72rem;color:var(--cue-muted);margin-left:auto}
-.match .shift.up {color:var(--cue-good)} .match .shift.down {color:#e5484d}
-.match .meter {display:block;height:3px;margin:.3rem 0;background:var(--cue-bar)}
-.match .meter i {display:block;height:100%;background:var(--lv)}
-.match .mw {font-size:.76rem;color:var(--cue-muted);line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;
-  -webkit-box-orient:vertical;overflow:hidden}
-.match .mw b {color:var(--cue-text);font-weight:600}
-.taste-strip {display:flex;flex-wrap:wrap;align-items:center;gap:.4rem;margin:.3rem 0 .7rem}
-.taste-strip .ts-label {font-size:.72rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--cue-muted);
-  margin-right:.3rem}
-.legend {display:flex;flex-wrap:wrap;gap:.45rem 1rem;margin:1.2rem 0 .4rem}
-.match-key {display:inline-flex;align-items:center;gap:.4rem;font-size:.84rem;color:var(--cue-text)}
-.match-key i {width:.7rem;height:.7rem;border-radius:2px;background:var(--lv)}
-
-/* ---------- Hover details on posters ---------- */
-.poster .tip {position:absolute;inset:0;z-index:3;display:flex;flex-direction:column;gap:.35rem;overflow-y:auto;
-  scrollbar-width:none;padding:.7rem;background:rgba(14,14,14,.93);color:#f2f2f2;opacity:0;
-  transition:opacity .18s ease;pointer-events:none;text-align:left}
-[class*="st-key-cuecard"]:hover .poster .tip {pointer-events:auto}
-[class*="st-key-cuecard"]:hover .poster .tip,.poster:focus-within .tip,.poster:focus .tip {opacity:1}
-.tip .tip-title {font-weight:700;font-size:.9rem;line-height:1.25;margin-top:auto}
-.tip .tip-title small {font-weight:500;opacity:.65;margin-left:.3rem}
-.tip ul {list-style:none;margin:0;padding:0;display:grid;gap:.28rem}
-.tip li {display:flex;gap:.45rem;align-items:flex-start;font-size:.74rem;line-height:1.35;margin:0;color:#cfcfcf}
-.tip li i {font-style:normal;flex-shrink:0;width:1rem;text-align:center;color:#8c8c8c}
-.tip li.hot i {color:#46d369}
-.tip li b {color:#fff}
-
-/* ---------- Featured pick (Discover) ---------- */
-.st-key-billboard {background:var(--cue-surface);border-radius:6px;padding:1.1rem!important;margin:.4rem 0 .2rem}
-.st-key-billboard .poster {max-width:220px}
-.bb-label {font-size:.74rem;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--cue-accent)}
-.bb-title {font-size:2.1rem;font-weight:800;letter-spacing:-.02em;line-height:1.1;margin:.35rem 0 .45rem}
-.bb-meta {font-size:.88rem;color:var(--cue-muted);margin-bottom:.8rem}
-.bb-meta .good {color:var(--cue-good);font-weight:700;margin-right:.5rem}
-.bb-why {font-size:.98rem;line-height:1.5;max-width:560px;color:var(--cue-text)}
-.bb-why b {font-weight:700}
-.bb-tags {display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.8rem}
-.bb-tags span {font-size:.76rem;background:var(--cue-control);border-radius:3px;padding:.2rem .5rem;color:var(--cue-muted)}
-.st-key-billboard .stButton button {min-height:2.5rem;font-size:.92rem}
-.st-key-billboard [class*="-like-off-"] button {background:var(--cue-text)!important}
-.st-key-billboard [class*="-like-off-"] button p {color:var(--cue-bg)!important}
-.st-key-billboard [class*="-like-off-"] button:hover {opacity:.85}
-
-/* ---------- Results page ---------- */
-.kpi {background:var(--cue-surface);border-radius:6px;padding:1rem 1.1rem;height:100%}
-.kpi .name {font-size:.74rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--cue-muted)}
-.kpi .value {font-size:2rem;font-weight:800;letter-spacing:-.02em;margin:.25rem 0 .1rem}
-.kpi .note {font-size:.82rem;color:var(--cue-muted)}
-.kpi .note b {color:var(--cue-text)}
-.tbl-wrap {overflow-x:auto;border-radius:6px;background:var(--cue-surface);margin-bottom:1rem}
-.tbl {width:100%;border-collapse:collapse;font-size:.88rem;font-variant-numeric:tabular-nums;margin:0!important}
+.chips {display:flex;flex-wrap:nowrap;gap:.3rem;margin-bottom:.55rem;height:1.45rem;overflow:hidden}
+.chip {font-size:.72rem;border:1px solid var(--cue-border);border-radius:999px;padding:.08rem .5rem;color:var(--cue-muted);
+  white-space:nowrap;flex-shrink:0}
+.score {display:flex;align-items:center;gap:.55rem;font-size:.85rem;color:var(--cue-muted);margin-bottom:.55rem;height:1.35rem}
+.score b {color:var(--cue-text)}
+.meter {flex:1;height:6px;border-radius:99px;background:var(--cue-bar);overflow:hidden}
+.meter i {display:block;height:100%;background:var(--cue-accent);border-radius:99px}
+.reason {background:var(--cue-accent-soft);border-radius:9px;padding:.55rem .65rem;font-size:.84rem;line-height:1.45;
+  margin-bottom:.6rem;height:5.9rem;box-sizing:border-box;overflow:hidden}
+.reason .why {display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.reason .label {display:block;font-size:.7rem;font-weight:600;letter-spacing:.06em;text-transform:uppercase;
+  color:var(--cue-accent);margin-bottom:.15rem}
+.kpi {background:var(--cue-surface);border:1px solid var(--cue-border);border-radius:14px;padding:1rem 1.1rem;height:100%}
+.kpi .name {font-size:.78rem;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--cue-muted)}
+.kpi .value {font-size:2rem;font-weight:700;letter-spacing:-.03em;margin:.25rem 0 .1rem}
+.kpi .note {font-size:.84rem;color:var(--cue-muted)}
+.kpi .note b {color:var(--cue-accent)}
+.tbl-wrap {overflow-x:auto;border:1px solid var(--cue-border);border-radius:12px;background:var(--cue-surface);margin-bottom:1rem}
+.tbl {width:100%;border-collapse:collapse;font-size:.9rem;font-variant-numeric:tabular-nums;margin:0!important}
 .tbl th,.tbl td {border-left:0!important;border-right:0!important;border-top:0!important;background:transparent}
 .tbl th,.tbl td {padding:.6rem .85rem;border-bottom:1px solid var(--cue-border);text-align:right;white-space:nowrap}
 .tbl thead th {color:var(--cue-muted);font-weight:600;font-size:.74rem;letter-spacing:.05em;text-transform:uppercase}
@@ -604,180 +788,14 @@ def section(title, note=""):
                 unsafe_allow_html=True)
 
 
-def because_text(movie):
-    """'Because you liked <b>Inside Man</b> on a Monday evening, like now · shares Crime' (html, plain)."""
-    shared = movie.get("shared") or []
-    when = f" {movie['because_when']}" if movie.get("because_when") else ""
-    tail = f" · shares {', '.join(shared)}" if shared else ""
-    plain = f"Because you liked {label(movie['because'])}{when}{tail}"
-    rich = f"Because you liked <b>{html.escape(label(movie['because']))}</b>{html.escape(when + tail)}"
-    return rich, plain
-
-
-def tooltip_html(movie, name, year, genres, explanations=True):
-    """Hover/focus panel over the poster: every signal behind the card, as short text lines.
-
-    With explanations off ("Show why"), only facts remain: predicted stars and rating counts.
-    """
-    lines = match_lines(movie["match"]) if movie.get("match") else []
-    if movie.get("prediction") is not None:
-        lines.append(("★", f"<b>{movie['prediction']:.1f}</b> stars predicted for you", False))
-    if not explanations:
-        pass
-    elif movie.get("moved", 0) > 0 and movie.get("context"):
-        lines.append(("↑", f"Up <b>{movie['moved']}</b> place{'s' if movie['moved'] != 1 else ''} for "
-                            f"{html.escape(movie['context'])}", True))
-    if explanations and movie.get("because"):
-        lines.append(("♥", because_text(movie)[0], bool(movie.get("because_when", "")
-                                                          and "like now" in movie["because_when"])))
-    if explanations and movie.get("context_tags"):
-        lines.append(("◷", "Lifted by your <b>" + html.escape(", ".join(movie["context_tags"])) + "</b>", True))
-    if explanations and movie.get("mood_match"):
-        lines.append(("◎", f"Matches your mood: <b>{html.escape(', '.join(movie['mood_match']))}</b>", True))
-    if movie.get("ratings"):
-        lines.append(("☰", f"{movie['ratings']:,} MovieLens ratings", False))
-    if movie.get("movie_id") is not None and int(movie["movie_id"]) in liked_ids():
-        lines.append(("♥", "In your likes", False))
-    if not lines:
-        lines.append(("☰", html.escape(" · ".join(genres) or "Movie"), False))
-    items = "".join(f'<li class="{"hot" if hot else ""}"><i>{icon}</i><span>{text}</span></li>'
-                    for icon, text, hot in lines)
-    return (f'<div class="tip" role="tooltip"><div class="tip-title">{html.escape(name)}'
-            f'{f"<small>{year}</small>" if year else ""}</div><ul>{items}</ul></div>')
-
-
-def liked_ids():
-    return {like["movie_id"] for like in st.session_state.likes}
-
-
-def usual_shift(m):
-    """How today's day weighting and mood move the movie compared with your usual taste."""
-    rank, usual = m["rank"], m["usual_rank"]
-    if usual > rank * 1.5 and usual - rank >= 20:
-        return "up", f"↑ usually #{usual:,}"
-    if rank > usual * 1.5 and rank - usual >= 20:
-        return "down", f"↓ usually #{usual:,}"
-    return "same", "about as usual"
-
-
-SHORT_VERDICT = {"Top pick today": "Top pick", "Not your taste today": "Not for today"}  # tiles are narrow
-
-
-def match_html(m):
-    """Compact fit line under a tile: rank and verdict, a thin meter, and the main reason."""
-    if m["liked"]:
-        return ('<div class="match lv5"><div class="mv"><b>In your likes</b></div>'
-                '<div class="meter"><i style="width:100%"></i></div>'
-                '<div class="mw">You liked this one, so it shapes every match.</div></div>')
-    direction, shift = usual_shift(m)
-    if m.get("basis") == "general":
-        why = "General appeal: no likes yet"
-        if m["mood_match"]:
-            why += f" · in your mood: {html.escape(', '.join(m['mood_match']))}"
-        elif m["mood_miss"]:
-            why += " · outside your mood"
-        if not (m["mood_match"] or m["mood_miss"]):  # no mood: today equals usual, so no shift to show
-            direction, shift = "same", ""
-    elif m["closest"]:
-        closest = m["closest"]
-        why = f"Closest to <b>{html.escape(display_title(closest['title'])[0])}</b>"
-        if closest["shared"]:
-            why += f" · {html.escape(', '.join(closest['shared'][:2]))}"
-    else:
-        why = "Far from all of your likes"
-    if m["mood_miss"] and not m["mood_match"] and m.get("basis") != "general":
-        why += " · outside your mood"
-    return (f'<div class="match lv{m["level"]}" title="Rank among {m["pool"]:,} comparable movies for your '
-            f'{html.escape(when_now)} taste"><div class="mv"><span class="mr">#{m["rank"]:,}</span>'
-            f'<b>{html.escape(SHORT_VERDICT.get(m["label"], m["label"]))}</b>'
-            f'<span class="shift {direction}">{shift}</span></div>'
-            f'<div class="meter"><i style="width:{max(m["percent"], 2):.0f}%"></i></div>'
-            f'<div class="mw">{why}</div></div>')
-
-
-def match_lines(m):
-    """Tooltip lines for a taste match: verdict, change from usual, what pulls it closer or away."""
-    if m["liked"]:
-        return [("♥", "<b>In your likes</b>", True)]
-    lines = [("◎", f"<b>{html.escape(m['label'])}</b>: #{m['rank']:,} of {m['pool']:,} for your "
-                   f"{html.escape(when_now)} taste, ahead of {m['percent']:.0f}%", m["level"] >= 3)]
-    direction, _ = usual_shift(m)
-    if direction != "same":
-        lines.append(("↕", f"Usually #{m['usual_rank']:,}. Today's day weighting and mood move it "
-                           f"<b>{'up' if direction == 'up' else 'down'}</b>", direction == "up"))
-    if m.get("basis") == "general":
-        lines.append(("♡", "No likes yet: ranked by general appeal and your mood. <b>Like a few movies</b> "
-                           "to see how close it is to your own taste", False))
-    if m["closest"]:
-        c = m["closest"]
-        shared = f" · shares {html.escape(', '.join(c['shared']))}" if c["shared"] else ""
-        lines.append(("♥", f"Pulled closer by <b>{html.escape(label(c['title']))}</b>, liked "
-                           f"{html.escape(c['when'])}{shared}", "like now" in c["when"]))
-    if m["furthest"]:
-        lines.append(("✕", f"Pushed away by <b>{html.escape(label(m['furthest']['title']))}</b>", False))
-    if m["total_likes"]:
-        lines.append(("☷", f"Shares a genre with <b>{m['sharing_likes']}</b> of your {m['total_likes']} likes", False))
-    if m["mood_match"]:
-        lines.append(("✓", f"In your mood: <b>{html.escape(', '.join(m['mood_match']))}</b>", True))
-    elif m["mood_miss"]:
-        lines.append(("✕", f"Outside your mood ({html.escape(', '.join(m['mood_miss']))})", False))
-    if m["low_data"]:
-        lines.append(("!", "Fewer than 20 ratings, so Discover never shows it", False))
-    return lines
-
-
-def current_taste():
-    """(mood, strength key, lean) as last set in Discover or Search."""
-    get = lambda key: st.session_state.get(f"kept_{key}", REMEMBERED[key])  # noqa: E731
-    return (list(get("mood") or []), MOOD_STRENGTHS.get(get("mood_strength") or "Strong"),
-            get("ctx_lean") or "Off")
-
-
-def with_match(rows, bundle, tables, likes, general=False):
-    """Attach today's taste match to movie rows.
-
-    Without likes it is a no-op unless `general` is set, in which case the fit uses general
-    appeal and the mood (what Discover shows before you like anything).
-    """
-    if not rows or (not likes and not general):
-        return rows
-    mood, strength, lean = current_taste()
-    found = taste_match(bundle, tables, ContextRanker(LEAN[lean]), likes, [int(r["movie_id"]) for r in rows],
-                        weekday=weekday, part=part, mood=set(mood), mood_strength=strength)
-    return [r | {"match": found.get(int(r["movie_id"]))} for r in rows]
-
-
-def taste_controls(genres, lean_disabled=False):
-    """Mood genres, mood strength and day weighting, shared by Discover and Search.
-
-    Returns (mood, strength key, lean, third column) so a page can add its own control.
-    """
-    for key in ("mood", "mood_strength", "ctx_lean"):
-        restore(key)
-    mood = st.pills("In the mood for", genres, selection_mode="multi", key="mood",
-                    help="Genres you are in the mood for. They are boosted on top of your taste.") or []
-    mood_col, lean_col, third = st.columns([1.1, 1.1, 0.8])
-    strength = mood_col.segmented_control(
-        "Mood strength", list(MOOD_STRENGTHS), key="mood_strength", disabled=not mood,
-        help="Nudge: a light boost. Strong: mood genres lead. Only these: nothing else.")
-    lean = lean_col.segmented_control(
-        f"Lean on {WEEKDAYS[weekday]} likes", list(LEAN), key="ctx_lean", disabled=lean_disabled,
-        help=f"How much likes made on a {WEEKDAYS[weekday]} (and in the {DAYPARTS[part]}) count right now. "
-             "Your preference: on MovieLens data this signal showed no measurable gain (see Project results).")
-    for key in ("mood", "mood_strength", "ctx_lean"):
-        keep(key)
-    return mood, MOOD_STRENGTHS.get(strength or "Strong"), lean or "Off", third
-
-
-def poster_html(movie, name, year, genres, rank=None, tip=True, explanations=True):
-    """Poster tile: the image (or a flat genre-coloured block with the title), small corner badges,
-    and the hover/focus details panel."""
-    badge = f'<span class="rank" title="Rank in this list">#{rank}</span>' if rank else ""
-    if explanations and movie.get("moved", 0) > 0 and movie.get("context"):
-        badge += f'<span class="lift" title="Places gained for {html.escape(movie["context"])}">↑{movie["moved"]}</span>'
-    if movie.get("movie_id") is not None and int(movie["movie_id"]) in liked_ids():
-        badge += '<span class="liked" title="In your likes">♥</span>'
-    details = tooltip_html(movie, name, year, genres, explanations) if tip else ""
+def card_html(movie, explanations, rank=None):
+    name, year = display_title(movie["title"])
+    genres = [g for g in str(movie["genres"]).split("|") if g]
+    color = GENRE_COLORS.get(genres[0] if genres else "", "#34444f")
+    second = GENRE_COLORS.get(genres[1], "#0b1114") if len(genres) > 1 else "#0b1114"
+    initials = "".join(word[0] for word in re.findall(r"[A-Za-z0-9]+", name)[:2]).upper() or "C"
+    badge = (f'<span class="year">{year}</span>' if year else "") + \
+        (f'<span class="rank" title="Rank in this list">#{rank}</span>' if rank else "")
     url = poster_url(movie.get("movie_id"))
     if url:
         body = f'<img src="{url}" alt="Poster: {html.escape(name)}" loading="lazy">'
@@ -1118,13 +1136,11 @@ else:
     if page == "Movie library":
         hero("Movie library", "Find an old favorite.",
              f"Browse {len(catalog):,} movies. Search a title, filter by genre, and save anything for later.")
-        query = st.text_input("Search movies", placeholder="Title, words or year, e.g. inside man 2006",
-                              icon=":material/search:",
-                              help="Every word must appear in the title, in any order. Accents and punctuation "
-                                   "are ignored. Press Enter to search.")
-        selected = st.pills("Genres", genres, selection_mode="multi", key="library_genres") or []
-        st.caption("Hover a poster for details. ♡ Like stamps the movie with "
-                   f"{WEEKDAYS[weekday]} {DAYPARTS[part]}.")
+        left, right = st.columns([2, 1])
+        query = left.text_input("Search movies", placeholder="Title, words or year, e.g. dark knight 2008",
+                                help="Every word must appear in the title, in any order. Accents and punctuation "
+                                     "are ignored. Press Enter to search.")
+        selected = right.multiselect("Genres", genres)
         records = catalog.assign(ratings=counts).rename_axis("movie_id").reset_index()[["movie_id", "title", "genres", "ratings"]]
         by_id = {int(r["movie_id"]): r for r in records.to_dict("records")}
         ranked, fuzzy = title_search(signature, catalog)(query, {m: r["ratings"] for m, r in by_id.items()})
@@ -1203,133 +1219,34 @@ else:
     else:
         hero("Discover", "Find your next movie.",
              "Pick a few movies you love, or start from a MovieLens profile. Every pick comes with the reason it was chosen.")
-
-        def open_search():
-            """Enter in the Discover search bar opens the Search page with that query."""
-            query = st.session_state.get("discover_search", "").strip()
-            if query:
-                st.session_state.search_query = st.session_state.kept_search_query = query
-                st.session_state.page = "Search"
-                st.session_state.discover_search = ""
-
-        with st.container(key="hero_search"):
-            st.text_input("Search any movie", key="discover_search", on_change=open_search,
-                          icon=":material/search:", label_visibility="collapsed",
-                          placeholder=f"Search any movie and see how it fits your {when_now} taste…")
-            st.markdown('<div class="hero-search-hint">Press Enter to search. Each result shows its rank for your '
-                        'taste today, from <b>Top pick</b> to <b>Not your taste</b>.</div>', unsafe_allow_html=True)
-        st.markdown(f'<div class="stats"><b>{len(catalog):,}</b> movies from {int(years.min())} to {int(years.max())} · '
-                    f'learned from <b>{len(history):,}</b> ratings by <b>{history.user_id.nunique():,}</b> MovieLens '
-                    f'members</div>', unsafe_allow_html=True)
-        tables, context_summary = context_model(signature, catalog)
-        likes = [like for like in st.session_state.likes if like["movie_id"] in titles]
-        when = f"{WEEKDAYS[weekday]} {DAYPARTS[part]}"
-        mood_now = current_taste()[0]
-        summary_bits = [f"{len(likes)} like{'s' if len(likes) != 1 else ''}", when]
-        if mood_now:
-            summary_bits.append("mood: " + ", ".join(mood_now))
-        with st.expander("Your taste and tonight's mood · " + " · ".join(summary_bits), icon=":material/tune:",
-                         expanded=not likes):
-            st.markdown('<div class="ctl-head">Your taste</div>', unsafe_allow_html=True)
-            mode = st.segmented_control("Start from", [":material/favorite: My likes", ":material/person: MovieLens profile"],
-                                        default=":material/favorite: My likes", key="start_from",
-                                        label_visibility="collapsed") or ":material/favorite: My likes"
-            user = None
-            if mode.endswith("My likes"):
-                # The picker mirrors the likes, which card hearts and the editor below also change.
-                # Streamlit drops a widget's state on pages that do not draw it, so the picker is
-                # re-seeded from the likes whenever its state is missing or stale, and only a real
-                # edit (the on_change callback) ever changes the likes.
-                if "fav_select" not in st.session_state or \
-                        st.session_state.get("fav_rev") != st.session_state.likes_rev:
-                    st.session_state.fav_select = [like["movie_id"] for like in likes]
-                    st.session_state.fav_rev = st.session_state.likes_rev
-
-                def picked_changed(titles=titles, weekday=weekday, part=part):
-                    picked = st.session_state.fav_select
-                    current = {like["movie_id"] for like in st.session_state.likes}
-                    kept = [like for like in st.session_state.likes if like["movie_id"] in picked
-                            or like["movie_id"] not in titles]
-                    added = [make_like(m, weekday=weekday, part=part, title=titles[m])
-                             for m in picked if m not in current]
-                    set_likes(kept + added)
-                    st.session_state.fav_rev = st.session_state.likes_rev
-
-                st.multiselect(
-                    "Movies you love", sorted(titles, key=lambda m: label(titles[m])),
-                    format_func=lambda m: label(titles[m]), key="fav_select", on_change=picked_changed,
-                    # "contains" + no select-all: Enter adds the one highlighted title, never every fuzzy match.
-                    filter_mode="contains", select_all=False,
-                    placeholder="Start typing a title, e.g. Inside Man",
-                    help=f"Each movie you add is stamped with the moment: right now that's {when}.")
-                if likes:
-                    with st.expander(f"When you liked them · {len(likes)}", icon=":material/schedule:"):
-                        st.caption("Each like keeps the day and time it happened. Change them here to try, "
-                                   "for example, \"I liked Inside Man on a Monday\".")
-                        frame = pd.DataFrame({"movie_id": [like["movie_id"] for like in likes],
-                                              "Movie": [label(titles[like["movie_id"]]) for like in likes],
-                                              "Day": [WEEKDAYS[like["weekday"]] for like in likes],
-                                              "Time of day": [DAYPARTS[like["part"]] for like in likes]})
-                        edited = st.data_editor(
-                            frame, hide_index=True, width="stretch", key=f"likes_editor_{st.session_state.likes_rev}",
-                            column_order=["Movie", "Day", "Time of day"], disabled=["Movie"],
-                            column_config={"Day": st.column_config.SelectboxColumn("Day", options=list(WEEKDAYS),
-                                                                                   required=True),
-                                           "Time of day": st.column_config.SelectboxColumn(
-                                               "Time of day", options=list(DAYPARTS), required=True)})
-                        changes = {int(m): (WEEKDAYS.index(day), DAYPARTS.index(tod))
-                                   for m, day, tod, day0, tod0 in zip(edited.movie_id, edited["Day"],
-                                                                      edited["Time of day"], frame["Day"],
-                                                                      frame["Time of day"])
-                                   if (day, tod) != (day0, tod0)}
-                        if changes:
-                            set_likes([like | ({"weekday": changes[like["movie_id"]][0],
-                                                "part": changes[like["movie_id"]][1]}
-                                               if like["movie_id"] in changes else {})
-                                       for like in st.session_state.likes])
-                            st.rerun()
+        st.markdown(f'<div class="stats ph-{page_phase}"><span class="stat"><b>{len(catalog):,}</b> movies</span>'
+                    f'<span class="stat"><b>{history.user_id.nunique():,}</b> MovieLens profiles</span>'
+                    f'<span class="stat"><b>{len(history):,}</b> ratings learned from</span>'
+                    f'<span class="stat">Films from <b>{int(years.min())}</b> to <b>{int(years.max())}</b></span>'
+                    f'<span class="stat"><b>{sum(poster_url(m) is not None for m in catalog.index):,}</b> posters</span></div>',
+                    unsafe_allow_html=True)
+        with st.container(border=True, key="controls"):
+            mode = st.radio("Start from", ["My favorites", "MovieLens profile"], horizontal=True)
+            liked, user = None, None
+            if mode == "My favorites":
+                liked = st.multiselect("Movies you love", sorted(titles, key=lambda m: label(titles[m])),
+                                       format_func=lambda m: label(titles[m]), key="favorites",
+                                       placeholder="Start typing a title, e.g. The Matrix")
             else:
-                user = st.selectbox("MovieLens user", sorted(history.user_id.unique().tolist()),
-                                    help="MovieLens profiles carry no like times here, so only the mood applies.")
-
-            st.markdown('<div class="ctl-head">Tonight</div>', unsafe_allow_html=True)
-            mood, strength_key, lean, count_col = taste_controls(genres, lean_disabled=user is not None)
-            count = count_col.segmented_control("Picks", [6, 12, 18], default=12, key="pick_count") or 12
-            left, right = st.columns(2)
-            discover = left.toggle("Discover less popular films", disabled=user is None and not likes)
+                user = st.selectbox("MovieLens user", sorted(history.user_id.unique().tolist()))
+            left, middle, right = st.columns(3)
+            count = left.selectbox("Number of picks", [6, 12, 18], index=1)
+            discover = middle.toggle("Discover less popular films", disabled=user is None and not liked)
             explanations = right.toggle("Show why", value=True)
-
-        ranker = ContextRanker(LEAN[lean] if user is None else LEAN["Off"])
-        personal = user is not None or bool(likes)
-        # One extra pick when personal: the first is featured above the grid.
-        rows = recommend_in_context(bundle, tables, ranker, likes=None if user is not None else likes,
-                                    user_id=user, k=count + personal, discover=discover, weekday=weekday,
-                                    part=part, mood=set(mood or []), mood_strength=strength_key)
-        on_day = sum(like["weekday"] == weekday for like in likes)
-        if user is None and likes:
-            if lean != "Off" and on_day:
-                text = (f"<b>{on_day} of your {len(likes)} likes</b> are from {WEEKDAYS[weekday]}s, so they "
-                        f"count extra right now ({lean.lower()}).")
-            elif lean != "Off":
-                text = (f"None of your likes are from a {WEEKDAYS[weekday]} yet, so the day changes nothing. "
-                        f"Like something now, or set a like's day under <i>When you liked them</i>.")
-            else:
-                text = "Day weighting is off: every like counts the same, whatever the day."
-            note = ("Day weighting is your preference. On MovieLens 1M it gave no measurable gain in "
-                    "top-10 accuracy.") if lean != "Off" else ""
-            st.markdown(f'<div class="ctx-banner"><span class="ctx-icon">{DAYPART_ICONS[part]}</span><div>'
-                        f'It\'s <b>{when}</b>. {text}<span class="note">{note}</span></div></div>',
-                        unsafe_allow_html=True)
-        mood_note = f" · mood: {', '.join(mood)}" if mood else ""
-        if personal and rows:
-            billboard(rows[0], f"Top pick for your {when}", explanations)
-            basis = f"MovieLens user {user}" if user is not None else f"{len(likes)} like{'s' if len(likes) != 1 else ''}"
-            section("More picks for you", f"Based on {basis}{mood_note}" + (" · discovery on" if discover else ""))
-            cards(rows[1:], "recommendation", explanations, ranked=True, first_rank=2)
+        rows = recommend(bundle, user, count, discover, liked_movies=liked)
+        personal = user is not None or bool(liked)
+        if personal:
+            basis = f"MovieLens user {user}" if user is not None else \
+                f"{len(liked)} favorite{'s' if len(liked) != 1 else ''}"
+            section("Picked for you", f"Based on {basis}" + (" · discovery on" if discover else ""))
         else:
-            section("Popular on CineCue", "Like a movie to personalise" + mood_note)
-            cards(rows, "recommendation", explanations, ranked=True,
-                  empty="No movies fit this mood. Try Nudge or Strong instead of Only these.")
+            section("Popular in the community", "Add a favorite to personalise")
+        cards(rows, "recommendation", explanations, ranked=True)
 
 st.markdown('<div class="footer">CineCue · Movie discovery, with a reason · Data: MovieLens 1M, GroupLens Research '
             '(Harper &amp; Konstan, 2015) · Posters: Wikipedia</div>', unsafe_allow_html=True)
